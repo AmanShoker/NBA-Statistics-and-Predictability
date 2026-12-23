@@ -1,5 +1,5 @@
 def teamsOrtgDrtg(team_name, season, stats_df=None):
-    """Return player GP, ORtg, and DRtg for one team's regular season."""
+    """Return player GP, ORtg, DRtg, and NetRtg for one team's regular season."""
     import pandas as pd
 
     if not isinstance(team_name, str) or not team_name.strip():
@@ -214,19 +214,21 @@ def teamsOrtgDrtg(team_name, season, stats_df=None):
             "MP": MP,
             "ORtg": ortg,
             "DRtg": drtg,
+            "NetRtg": ortg - drtg,
         })
 
     ratings_df = pd.DataFrame(ratings).sort_values(
         "MP", ascending=False
     ).reset_index(drop=True)
-    ratings_df[["MP", "ORtg", "DRtg"]] = ratings_df[
-        ["MP", "ORtg", "DRtg"]
+    ratings_df[["MP", "ORtg", "DRtg", "NetRtg"]] = ratings_df[
+        ["MP", "ORtg", "DRtg", "NetRtg"]
     ].round(2)
-    return ratings_df[["player", "GP", "MP", "ORtg", "DRtg"]]
+    return ratings_df[["player", "GP", "MP", "ORtg", "DRtg", "NetRtg"]]
+
 
 
 def OrtgDrtgTeams(season, stats_df=None):
-    """Return team GP, ORtg, and DRtg for all teams in one regular season."""
+    """Return team GP, ORtg, DRtg, and NetRtg for one regular season."""
     import pandas as pd
 
     if not isinstance(season, str):
@@ -310,11 +312,12 @@ def OrtgDrtgTeams(season, stats_df=None):
             "GP": team_rows["gameId"].nunique(),
             "ORtg": 100 * team_totals["points"] / total_poss,
             "DRtg": 100 * opp_totals["points"] / total_poss,
+            "NetRtg": 100 * (team_totals["points"] - opp_totals["points"]) / total_poss,
         })
 
     return (
         pd.DataFrame(ratings)
-        .round({"ORtg": 2, "DRtg": 2})
+        .round({"ORtg": 2, "DRtg": 2, "NetRtg": 2})
         .sort_values("ORtg", ascending=False)
         .reset_index(drop=True)
     )

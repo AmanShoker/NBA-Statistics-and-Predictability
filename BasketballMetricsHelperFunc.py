@@ -1139,3 +1139,649 @@ def WinShares(team_name, season, stats_df=None, team_stats_df=None, players_df=N
         team_name, season, stats_df, team_stats_df, players_df
     )
     return ratings[["player", "OWS", "DWS", "WS"]]
+
+
+
+def PER(team_name, season, stats_df=None, team_stats_df=None):
+    """Return per-player PER for a YYYY-YYYY team season.
+
+    League-wide player and team data are used to calculate PER's averages.
+    Supplied dataframes must therefore contain the full league season.
+    """
+    import math
+    import pandas as pd
+
+    data = _prepare_win_shares_data(team_name, season, stats_df, team_stats_df)
+    start_year = data["start_year"]
+    if start_year < 1951:
+        raise ValueError("PER requires seasons starting in 1951 or later.")
+
+    team_stat_rows = data["season_team_rows"]
+    league = team_stat_rows[
+        [
+            "teamScore", "fieldGoalsAttempted", "fieldGoalsMade",
+            "freeThrowsAttempted", "freeThrowsMade", "assists",
+            "reboundsOffensive", "reboundsTotal", "foulsPersonal",
+            "turnovers", "turnoversTeam",
+        ]
+    ].sum()
+    league_team_games = (
+        team_stat_rows[["teamName", "gameId"]].drop_duplicates().shape[0]
+    )
+    if league_team_games <= 0:
+        raise ValueError(f"League team-game data are missing for {season}.")
+
+    league_field_goals = league["fieldGoalsMade"]
+    league_free_throws = league["freeThrowsMade"]
+    league_free_throw_attempts = league["freeThrowsAttempted"]
+    league_assists = league["assists"]
+    league_personal_fouls = league["foulsPersonal"]
+    if (
+        league_field_goals <= 0
+        or league_free_throws <= 0
+        or league_personal_fouls <= 0
+    ):
+        raise ValueError(
+            f"League PER denominator statistics must be positive for {season}."
+        )
+
+    factor = (
+        (2 / 3)
+        - (0.5 * (league_assists / league_field_goals))
+        / (2 * (league_field_goals / league_free_throws))
+    )
+    if start_year >= 1977:
+        league_possessions = (
+            league["fieldGoalsAttempted"] - league["reboundsOffensive"]
+            + league["turnovers"] + league["turnoversTeam"]
+            + 0.44 * league_free_throw_attempts
+        )
+        if league_possessions <= 0:
+            raise ValueError(f"League possessions must be positive for {season}.")
+        value_of_possession = league["teamScore"] / league_possessions
+    else:
+        value_of_possession = 1.0
+
+    if start_year >= 1973:
+        league_rebounds = league["reboundsTotal"]
+        if league_rebounds <= 0:
+            raise ValueError(f"League rebounds must be positive for {season}.")
+        defensive_rebound_pct = (
+            league_rebounds - league["reboundsOffensive"]
+        ) / league_rebounds
+    else:
+        defensive_rebound_pct = 0.7
+
+    team_rows = team_stat_rows.copy()
+    team_rows["_team_key"] = team_rows["teamName"].astype("string").str.casefold()
+    team_summary = {}
+    for team_key, rows in team_rows.groupby("_team_key"):
+        team_summary[team_key] = {
+            "assists": rows["assists"].sum(),
+            "fieldGoalsMade": rows["fieldGoalsMade"].sum(),
+            "points": rows["teamScore"].sum(),
+            "opponentPoints": rows["opponentScore"].sum(),
+            "games": rows["gameId"].nunique(),
+            "possessions": _win_shares_possessions(rows),
+        }
+
+    league_points_per_game = league["teamScore"] / league_team_games
+    league_pace = (
+        _win_shares_possessions(team_stat_rows) / league_team_games
+        if start_year >= 1973 else 0.0
+    )
+    player_stat_cols = [
+        "numMinutes", "points", "assists", "blocks", "steals",
+        "fieldGoalsAttempted", "fieldGoalsMade", "threePointersMade",
+        "freeThrowsAttempted", "freeThrowsMade", "reboundsDefensive",
+        "reboundsOffensive", "reboundsTotal", "foulsPersonal", "turnovers",
+    ]
+    league_player_rows = data["season_player_rows"]
+    active_rows = league_player_rows.loc[league_player_rows["numMinutes"].gt(0)]
+    players = (
+        active_rows.groupby(
+            ["playerteamName", "personId", "firstName", "lastName"],
+            as_index=False,
+        )[player_stat_cols].sum()
+    )
+    if players.empty:
+        raise ValueError(f"No players with recorded minutes found for {season}.")
+
+    league_aper_weighted_sum = 0.0
+    league_minutes = 0.0
+    team_aper = {}
+    for player in players.to_dict("records"):
+        team_key = str(player["playerteamName"]).casefold()
+        team = team_summary.get(team_key)
+        if team is None or team["fieldGoalsMade"] <= 0 or team["games"] <= 0:
+            raise ValueError(
+                f"Team PER inputs are incomplete for {player['playerteamName']}."
+            )
+
+        team_assist_fg_ratio = team["assists"] / team["fieldGoalsMade"]
+        three_pointers = player["threePointersMade"] if start_year >= 1979 else 0.0
+        turnovers = player["turnovers"] if start_year >= 1977 else 0.0
+        steals = player["steals"] if start_year >= 1973 else 0.0
+        blocks = player["blocks"] if start_year >= 1973 else 0.0
+        offensive_rebounds = (
+            player["reboundsOffensive"]
+            if start_year >= 1973
+            else 0.3 * player["reboundsTotal"]
+        )
+
+        unadjusted_per = (
+            three_pointers
+            + (2 / 3) * player["assists"]
+            + (2 - factor * team_assist_fg_ratio) * player["fieldGoalsMade"]
+            + player["freeThrowsMade"] * 0.5 * (
+                1 + (1 - team_assist_fg_ratio) + (2 / 3) * team_assist_fg_ratio
+            )
+            - value_of_possession * turnovers
+            - value_of_possession * defensive_rebound_pct
+            * (player["fieldGoalsAttempted"] - player["fieldGoalsMade"])
+            - value_of_possession * 0.44
+            * (0.44 + 0.56 * defensive_rebound_pct)
+            * (player["freeThrowsAttempted"] - player["freeThrowsMade"])
+            + value_of_possession * (1 - defensive_rebound_pct)
+            * (player["reboundsTotal"] - offensive_rebounds)
+            + value_of_possession * defensive_rebound_pct * offensive_rebounds
+            + value_of_possession * steals
+            + value_of_possession * defensive_rebound_pct * blocks
+            - player["foulsPersonal"] * (
+                league_free_throws / league_personal_fouls
+                - 0.44 * (league_free_throw_attempts / league_personal_fouls)
+                * value_of_possession
+            )
+        ) / player["numMinutes"]
+
+        if start_year >= 1973:
+            if team["possessions"] <= 0 or league_pace <= 0:
+                raise ValueError(
+                    f"Team pace must be positive for {player['playerteamName']}."
+                )
+            pace_adjustment = league_pace / (
+                team["possessions"] / team["games"]
+            )
+        else:
+            team_points_per_game = team["points"] / team["games"]
+            opponent_points_per_game = team["opponentPoints"] / team["games"]
+            pace_denominator = team_points_per_game + opponent_points_per_game
+            if pace_denominator <= 0:
+                raise ValueError(
+                    f"Team scoring must be positive for {player['playerteamName']}."
+                )
+            pace_adjustment = (
+                2 * league_points_per_game / pace_denominator
+            )
+
+        adjusted_per = pace_adjustment * unadjusted_per
+        player_key = (
+            team_key,
+            player["personId"],
+            player["firstName"],
+            player["lastName"],
+        )
+        team_aper[player_key] = adjusted_per
+        league_aper_weighted_sum += adjusted_per * player["numMinutes"]
+        league_minutes += player["numMinutes"]
+
+    if league_minutes <= 0:
+        raise ValueError(f"League player minutes must be positive for {season}.")
+    league_adjusted_per = league_aper_weighted_sum / league_minutes
+    if not math.isfinite(league_adjusted_per) or league_adjusted_per == 0:
+        raise ValueError(f"League average adjusted PER must be nonzero for {season}.")
+
+    team_key = team_name.strip().casefold()
+    team_players = data["players"]
+    per_values = []
+    for player in team_players.to_dict("records"):
+        player_key = (
+            team_key,
+            player["personId"],
+            player["firstName"],
+            player["lastName"],
+        )
+        adjusted_per = team_aper[player_key]
+        per_values.append(adjusted_per * (15 / league_adjusted_per))
+
+    results = pd.DataFrame({
+        "player": team_players["player"].tolist(),
+        "PER": per_values,
+        "_minutes": team_players["numMinutes"].tolist(),
+    })
+    return results.sort_values(
+        "_minutes", ascending=False, kind="mergesort"
+    ).drop(columns="_minutes").reset_index(drop=True).round({"PER": 2})
+
+
+def GameScore(team_name, season, stats_df=None):
+    """Return each player's average per-game Game Score for a team season."""
+    import pandas as pd
+
+    if not isinstance(team_name, str) or not team_name.strip():
+        raise ValueError("team_name must be a non-empty team name.")
+    if not isinstance(season, str):
+        raise ValueError("season must be formatted as 'YYYY-YYYY'.")
+    season_parts = season.strip().split("-")
+    if len(season_parts) != 2:
+        raise ValueError("season must be formatted as 'YYYY-YYYY'.")
+    try:
+        start_year, end_year = (int(part) for part in season_parts)
+    except ValueError as exc:
+        raise ValueError("season must be formatted as 'YYYY-YYYY'.") from exc
+    if end_year != start_year + 1:
+        raise ValueError("season must contain consecutive years, such as '2026-2027'.")
+
+    if stats_df is None:
+        stats_df = globals().get("player_stats_df")
+    if stats_df is None:
+        stats_df = _load_win_shares_csv("PlayerStatistics.csv")
+
+    identity_cols = {
+        "gameDate", "gameType", "gameId", "personId", "firstName",
+        "lastName", "playerteamName", "numMinutes",
+    }
+    required_stats = {
+        "points", "fieldGoalsMade", "fieldGoalsAttempted",
+        "freeThrowsAttempted", "freeThrowsMade", "assists", "foulsPersonal",
+    }
+    missing_cols = (identity_cols | required_stats).difference(stats_df.columns)
+    if missing_cols:
+        raise ValueError(
+            f"Player statistics are missing columns: {sorted(missing_cols)}"
+        )
+
+    rows = stats_df.copy()
+    stat_cols = [
+        "points", "fieldGoalsMade", "fieldGoalsAttempted",
+        "freeThrowsAttempted", "freeThrowsMade", "reboundsOffensive",
+        "reboundsDefensive", "reboundsTotal", "steals", "assists",
+        "blocks", "foulsPersonal", "turnovers", "numMinutes",
+    ]
+    for col in stat_cols:
+        if col not in rows.columns:
+            rows[col] = 0
+        rows[col] = pd.to_numeric(rows[col], errors="coerce")
+
+    if "reboundsDefensive" not in stats_df.columns:
+        rows["reboundsDefensive"] = (
+            rows["reboundsTotal"] - rows["reboundsOffensive"]
+        ).clip(lower=0)
+    else:
+        rows["reboundsDefensive"] = rows["reboundsDefensive"].fillna(
+            (rows["reboundsTotal"] - rows["reboundsOffensive"]).clip(lower=0)
+        )
+    rows[stat_cols] = rows[stat_cols].fillna(0)
+
+    game_dates = pd.to_datetime(rows["gameDate"], errors="coerce")
+    rows = rows.loc[
+        (rows["gameType"] == "Regular Season")
+        & (game_dates >= f"{start_year}-10-01")
+        & (game_dates < f"{end_year}-07-01")
+        & rows["playerteamName"].astype("string").str.casefold().eq(
+            team_name.strip().casefold()
+        )
+        & rows["numMinutes"].gt(0)
+    ].copy()
+    if rows.empty:
+        raise ValueError(f"No {team_name} played box-score data found for {season}.")
+
+    rows["GameScore"] = (
+        rows["points"]
+        + 0.4 * rows["fieldGoalsMade"]
+        - 0.7 * rows["fieldGoalsAttempted"]
+        - 0.4 * (rows["freeThrowsAttempted"] - rows["freeThrowsMade"])
+        + 0.7 * rows["reboundsOffensive"]
+        + 0.3 * rows["reboundsDefensive"]
+        + rows["steals"]
+        + 0.7 * rows["assists"]
+        + 0.7 * rows["blocks"]
+        - 0.4 * rows["foulsPersonal"]
+        - rows["turnovers"]
+    )
+    players = (
+        rows.groupby(
+            ["personId", "firstName", "lastName"], as_index=False
+        )
+        .agg(GameScore=("GameScore", "mean"))
+    )
+    players["player"] = (
+        players["firstName"].astype(str) + " " + players["lastName"].astype(str)
+    )
+    return (
+        players[["player", "GameScore"]]
+        .sort_values("GameScore", ascending=False, kind="mergesort")
+        .reset_index(drop=True)
+        .round({"GameScore": 2})
+    )
+
+
+def Pace(team_name, season, stats_df=None, team_stats_df=None):
+    """Return the team's season Pace Factor for seasons from 1973-74 onward."""
+    data = _prepare_win_shares_data(team_name, season, stats_df, team_stats_df)
+    if data["start_year"] < 1973:
+        raise ValueError("Pace Factor is available starting in the 1973-74 season.")
+
+    team_games = data["team_game_rows"]["gameId"].nunique()
+    opponent_games = data["opponent_game_rows"]["gameId"].nunique()
+    if team_games <= 0 or team_games != opponent_games:
+        raise ValueError(
+            f"Team and opponent game data are incomplete for {team_name} in {season}."
+        )
+
+    team_minutes = data["player_team_rows"]["numMinutes"].sum()
+    if team_minutes <= 0:
+        raise ValueError(
+            f"Team player minutes must be positive for {team_name} in {season}."
+        )
+
+    team_possessions = _win_shares_possessions(data["team_game_rows"])
+    opponent_possessions = _win_shares_possessions(data["opponent_game_rows"])
+    return round(
+        48 * ((team_possessions + opponent_possessions) / (2 * (team_minutes / 5))),
+        2,
+    )
+
+
+def _calculate_player_efficiency_metrics(
+    team_name, season, stats_df=None, team_stats_df=None
+):
+    """Calculate per-player season rates as fractions; unavailable rates are NaN."""
+    import math
+    import pandas as pd
+
+    if stats_df is None:
+        stats_df = globals().get("player_stats_df")
+    if stats_df is None:
+        stats_df = _load_win_shares_csv("PlayerStatistics.csv")
+    if team_stats_df is None:
+        team_stats_df = _load_win_shares_csv("TeamStatistics.csv")
+
+    player_source_cols = set(stats_df.columns)
+    team_source_cols = set(team_stats_df.columns)
+    data = _prepare_win_shares_data(
+        team_name, season, stats_df, team_stats_df
+    )
+    start_year = data["start_year"]
+
+    def require_columns(columns, available, source_name):
+        missing = columns.difference(available)
+        if missing:
+            raise ValueError(
+                f"{source_name} are missing columns required for {season}: "
+                f"{sorted(missing)}"
+            )
+
+    if start_year >= 1973:
+        require_columns(
+            {"reboundsOffensive", "reboundsTotal", "steals", "blocks"},
+            player_source_cols,
+            "Player statistics",
+        )
+        require_columns({"turnoversTeam"}, team_source_cols, "Team statistics")
+    if start_year >= 1977:
+        require_columns({"turnovers"}, player_source_cols, "Player statistics")
+    if start_year >= 1979:
+        require_columns({"threePointersMade"}, player_source_cols, "Player statistics")
+        require_columns(
+            {"threePointersAttempted"}, team_source_cols, "Team statistics"
+        )
+
+    team_rows = data["team_game_rows"]
+    opponent_rows = data["opponent_game_rows"]
+    team_game_ids = set(team_rows["gameId"])
+    opponent_game_ids = set(opponent_rows["gameId"])
+    if not team_game_ids or team_game_ids != opponent_game_ids:
+        raise ValueError(
+            f"Team and opponent game data are incomplete for {team_name} in {season}."
+        )
+
+    team_minutes = data["player_team_rows"]["numMinutes"].sum()
+    if team_minutes <= 0:
+        raise ValueError(
+            f"Team player minutes must be positive for {team_name} in {season}."
+        )
+    team_minutes_per_five = team_minutes / 5
+
+    team_totals = data["team_totals"]
+    opponent_totals = data["opponent_totals"]
+    team_possessions = _win_shares_possessions(team_rows)
+    opponent_possessions = _win_shares_possessions(opponent_rows)
+    if start_year >= 1973 and (
+        team_possessions <= 0 or opponent_possessions <= 0
+    ):
+        raise ValueError(
+            f"Team and opponent possessions must be positive for {season}."
+        )
+
+    def sum_team_stat(rows, column):
+        values = pd.to_numeric(rows[column], errors="coerce")
+        if values.isna().any():
+            raise ValueError(
+                f"Team statistic '{column}' has missing values for {season}."
+            )
+        return values.sum()
+
+    def team_defensive_rebounds(rows, totals):
+        if "reboundsDefensive" in rows.columns:
+            values = pd.to_numeric(rows["reboundsDefensive"], errors="coerce")
+            fallback = rows["reboundsTotal"] - rows["reboundsOffensive"]
+            values = values.fillna(fallback)
+            if values.isna().any():
+                raise ValueError(
+                    f"Team defensive rebounds are incomplete for {season}."
+                )
+            return values.sum()
+        return totals["reboundsTotal"] - totals["reboundsOffensive"]
+
+    opponent_three_point_attempts = (
+        sum_team_stat(opponent_rows, "threePointersAttempted")
+        if start_year >= 1979
+        else 0.0
+    )
+    team_field_goals = team_totals["fieldGoalsMade"]
+    team_offensive_rebounds = team_totals["reboundsOffensive"]
+    opponent_offensive_rebounds = opponent_totals["reboundsOffensive"]
+    team_defensive_rebounds_total = team_defensive_rebounds(
+        team_rows, team_totals
+    )
+    opponent_defensive_rebounds_total = team_defensive_rebounds(
+        opponent_rows, opponent_totals
+    )
+    opponent_field_goal_attempts = opponent_totals["fieldGoalsAttempted"]
+    team_rebounds = team_totals["reboundsTotal"]
+    opponent_rebounds = opponent_totals["reboundsTotal"]
+    rebound_stats_available = start_year >= 1973
+    possession_stats_available = start_year >= 1973
+    turnover_stats_available = start_year >= 1977
+    three_point_stats_available = start_year >= 1979
+
+    def ratio(numerator, denominator):
+        if denominator == 0 or not math.isfinite(denominator):
+            return float("nan")
+        return numerator / denominator
+
+    players = data["players"]
+    results = []
+    for player in players.to_dict("records"):
+        minutes = player["numMinutes"]
+        minutes_share = minutes / team_minutes_per_five
+        field_goals = player["fieldGoalsMade"]
+        field_goal_attempts = player["fieldGoalsAttempted"]
+        three_pointers = (
+            player["threePointersMade"] if three_point_stats_available else 0
+        )
+        free_throws = player["freeThrowsMade"]
+        free_throw_attempts = player["freeThrowsAttempted"]
+        assists = player["assists"]
+        turnovers = player["turnovers"] if turnover_stats_available else 0
+        offensive_rebounds = player["reboundsOffensive"]
+        total_rebounds = player["reboundsTotal"]
+        if "reboundsDefensive" in player_source_cols:
+            defensive_rebounds = player["reboundsDefensive"]
+        else:
+            defensive_rebounds = max(total_rebounds - offensive_rebounds, 0)
+
+        efficiency_attempts = (
+            field_goal_attempts + 0.475 * free_throw_attempts
+        )
+        assist_turnover_opportunities = (
+            efficiency_attempts + assists + turnovers
+        )
+        teammate_field_goals = (
+            minutes_share * team_field_goals - field_goals
+        )
+        team_possessions_for_player = minutes_share * team_possessions
+        opponent_possessions_for_player = minutes_share * opponent_possessions
+        opponent_shot_attempts_for_player = minutes_share * (
+            opponent_field_goal_attempts - opponent_three_point_attempts
+        )
+
+        results.append({
+            "player": player["player"],
+            "eFG%": ratio(
+                field_goals + 0.5 * three_pointers, field_goal_attempts
+            ),
+            "TS%": ratio(
+                player["points"], 2 * efficiency_attempts
+            ),
+            "FTR": ratio(free_throws, field_goal_attempts),
+            "ORB%": (
+                ratio(
+                    offensive_rebounds / minutes,
+                    team_offensive_rebounds + opponent_defensive_rebounds_total,
+                ) * team_minutes_per_five
+                if rebound_stats_available else float("nan")
+            ),
+            "DRB%": (
+                ratio(
+                    defensive_rebounds / minutes,
+                    team_defensive_rebounds_total + opponent_offensive_rebounds,
+                ) * team_minutes_per_five
+                if rebound_stats_available else float("nan")
+            ),
+            "TRB%": (
+                ratio(
+                    total_rebounds / minutes,
+                    team_rebounds + opponent_rebounds,
+                ) * team_minutes_per_five
+                if rebound_stats_available else float("nan")
+            ),
+            "hAST%": (
+                ratio(assists, assist_turnover_opportunities)
+                if turnover_stats_available else float("nan")
+            ),
+            "pAST%": ratio(assists, teammate_field_goals),
+            "AST/p%": (
+                ratio(assists, team_possessions_for_player)
+                if possession_stats_available else float("nan")
+            ),
+            "STL%": (
+                ratio(player["steals"], opponent_possessions_for_player)
+                if possession_stats_available else float("nan")
+            ),
+            "BLK%": (
+                ratio(player["blocks"], opponent_shot_attempts_for_player)
+                if rebound_stats_available else float("nan")
+            ),
+            "TOV%": (
+                ratio(turnovers, assist_turnover_opportunities)
+                if turnover_stats_available else float("nan")
+            ),
+        })
+
+    return pd.DataFrame(results).round(4)
+
+
+def EffectiveFieldGoalPercentage(
+    team_name, season, stats_df=None, team_stats_df=None
+):
+    """Return each player's season eFG% as a fraction."""
+    return _calculate_player_efficiency_metrics(
+        team_name, season, stats_df, team_stats_df
+    )[["player", "eFG%"]]
+
+
+def TrueShootingPercentage(team_name, season, stats_df=None, team_stats_df=None):
+    """Return each player's season TS% as a fraction."""
+    return _calculate_player_efficiency_metrics(
+        team_name, season, stats_df, team_stats_df
+    )[["player", "TS%"]]
+
+
+def FreeThrowRate(team_name, season, stats_df=None, team_stats_df=None):
+    """Return each player's season free-throw rate."""
+    return _calculate_player_efficiency_metrics(
+        team_name, season, stats_df, team_stats_df
+    )[["player", "FTR"]]
+
+
+def OffensiveReboundingPercentage(
+    team_name, season, stats_df=None, team_stats_df=None
+):
+    """Return each player's season ORB% as a fraction."""
+    return _calculate_player_efficiency_metrics(
+        team_name, season, stats_df, team_stats_df
+    )[["player", "ORB%"]]
+
+
+def DefensiveReboundingPercentage(
+    team_name, season, stats_df=None, team_stats_df=None
+):
+    """Return each player's season DRB% as a fraction."""
+    return _calculate_player_efficiency_metrics(
+        team_name, season, stats_df, team_stats_df
+    )[["player", "DRB%"]]
+
+
+def TotalReboundingPercentage(
+    team_name, season, stats_df=None, team_stats_df=None
+):
+    """Return each player's season TRB% as a fraction."""
+    return _calculate_player_efficiency_metrics(
+        team_name, season, stats_df, team_stats_df
+    )[["player", "TRB%"]]
+
+
+def HollingerAssistRatio(team_name, season, stats_df=None, team_stats_df=None):
+    """Return each player's Hollinger assist ratio."""
+    return _calculate_player_efficiency_metrics(
+        team_name, season, stats_df, team_stats_df
+    )[["player", "hAST%"]]
+
+
+def PomeroyAssistRatio(team_name, season, stats_df=None, team_stats_df=None):
+    """Return each player's Pomeroy assist ratio."""
+    return _calculate_player_efficiency_metrics(
+        team_name, season, stats_df, team_stats_df
+    )[["player", "pAST%"]]
+
+
+def AssistsPerTeamPossession(
+    team_name, season, stats_df=None, team_stats_df=None
+):
+    """Return each player's assists per team possession."""
+    return _calculate_player_efficiency_metrics(
+        team_name, season, stats_df, team_stats_df
+    )[["player", "AST/p%"]]
+
+
+def StealPercentage(team_name, season, stats_df=None, team_stats_df=None):
+    """Return each player's season STL% as a fraction."""
+    return _calculate_player_efficiency_metrics(
+        team_name, season, stats_df, team_stats_df
+    )[["player", "STL%"]]
+
+
+def BlockPercentage(team_name, season, stats_df=None, team_stats_df=None):
+    """Return each player's season BLK% as a fraction."""
+    return _calculate_player_efficiency_metrics(
+        team_name, season, stats_df, team_stats_df
+    )[["player", "BLK%"]]
+
+
+def TurnoverPercentage(team_name, season, stats_df=None, team_stats_df=None):
+    """Return each player's season TOV% as a fraction."""
+    return _calculate_player_efficiency_metrics(
+        team_name, season, stats_df, team_stats_df
+    )[["player", "TOV%"]]

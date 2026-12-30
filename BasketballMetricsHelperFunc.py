@@ -3035,3 +3035,162 @@ def get_season_team_ratings(year, team_stats_df, player_stats_df=None,
                                      "excluded_game_ids":excluded,
                                      "ignored_unplayed_games":unplayed}
     return result
+
+def _position_group(value):
+    """Use the broad position reported in the game log."""
+    if pd.isna(value):
+        return None
+    value = str(value).strip().upper().replace("-", " ").replace("/", " ")
+    value = " ".join(value.split())
+    groups = {
+        "G": "Guard", "PG": "Guard", "SG": "Guard", "G G": "Guard",
+        "GUARD": "Guard", "POINT GUARD": "Guard", "SHOOTING GUARD": "Guard",
+        "F": "Forward", "SF": "Forward", "PF": "Forward", "F F": "Forward",
+        "FORWARD": "Forward", "SMALL FORWARD": "Forward", "POWER FORWARD": "Forward",
+        "C": "Center", "CENTER": "Center", "CENTRE": "Center",
+        "G F": "Guard / Forward", "F G": "Guard / Forward",
+        "F C": "Forward / Center", "C F": "Forward / Center",
+        "G C": "Guard / Center", "C G": "Guard / Center",
+        "GUARD FORWARD": "Guard / Forward", "FORWARD GUARD": "Guard / Forward",
+        "FORWARD CENTER": "Forward / Center", "CENTER FORWARD": "Forward / Center",
+    }
+    return groups.get(value)
+
+
+def _bio_positions(players_df):
+    """Read Guard/Forward/Center flags without guessing a primary position."""
+    if players_df is None:
+        return {}
+    required = {"personId", "guard", "forward", "center"}
+    missing = required.difference(players_df.columns)
+    if missing:
+        raise ValueError(f"Players.csv is missing columns: {sorted(missing)}")
+
+    bio = players_df[["personId", "guard", "forward", "center"]].copy()
+    bio["personId"] = _normalized_id(bio["personId"])
+    for column in ("guard", "forward", "center"):
+        values = bio[column].astype("string").str.strip().str.casefold()
+        bio[column] = (
+            values.isin(["true", "t", "yes", "y"])
+            | pd.to_numeric(values, errors="coerce").gt(0).fillna(False)
+        )
+    flags = bio.dropna(subset=["personId"]).groupby("personId")[
+        ["guard", "forward", "center"]
+    ].any()
+    result = {}
+    for person_id, row in flags.iterrows():
+        labels = [
+            label for column, label in (
+                ("guard", "Guard"), ("forward", "Forward"), ("center", "Center")
+            ) if row[column]
+        ]
+        if labels:
+            result[person_id] = " / ".join(labels)
+    return result
+
+def get_season_defensive_box_stats(
+    year, player_stats_df, players_df=None, team_stats_df=None, min_mpg=20
+):
+    """Return regular-season steals/blocks per game, MPG and player position.
+
+    One row per player/team stint. Position is the most frequently recorded
+    starting position (ties broken by recorded starting minutes, then name),
+    grouped into guard, forward, center or a recorded hybrid. Players without
+    a usable starting position fall back to the flags in Players.csv.
+
+    Supply team_stats_df to use the same matched games as BPM/VORP. Without
+    team data, all regular-season player rows with positive minutes are used.
+    Players missing a steal or block count for a played game are excluded
+    from the plotting dataset rather than treating the missing count as zero.
+    """
+    if not np.isfinite(min_mpg) or min_mpg < 0:
+        raise ValueError("min_mpg must be finite and nonnegative.")
+    if team_stats_df is not None:
+        rows, _, coverage = prepare_season_games(
+            year, player_stats_df, team_stats_df
+        )
+    else:
+        rows = _season_rows(player_stats_df, year)
+        coverage = None
+
+    required = {
+        "personId", "gameId", "playerteamName", "firstName", "lastName",
+        "numMinutes", "steals", "blocks",
+    }
+    missing = required.difference(rows.columns)
+    if missing:
+        raise ValueError(f"Player statistics are missing columns: {sorted(missing)}")
+    rows = rows.copy()
+    rows["personId"] = _normalized_id(rows["personId"])
+    rows["gameId"] = _normalized_id(rows["gameId"])
+    rows = rows.loc[rows["numMinutes"].gt(0)].dropna(
+        subset=["personId", "gameId", "playerteamName"]
+    ).copy()
+    rows["playerteamName"] = rows["playerteamName"].astype("string").str.strip()
+    rows["Player"] = (
+        rows["firstName"].astype("string").fillna("") + " "
+        + rows["lastName"].astype("string").fillna("")
+    ).str.strip()
+    if rows.duplicated(["personId", "gameId"]).any():
+        raise ValueError("Duplicate played player-game rows; deduplicate the player CSV.")
+    for col in ("steals", "blocks"):
+        n = pd.to_numeric(rows[col], errors="coerce")
+        rows[col] = n.where(n.ge(0) & np.isfinite(n))
+
+    keys = ["personId", "playerteamName"]
+    result = rows.groupby(keys, as_index=False).agg(
+        Player=("Player", "last"),
+        GP=("gameId", "nunique"),
+        Minutes=("numMinutes", "sum"),
+        Steals=("steals", "sum"),
+        Blocks=("blocks", "sum"),
+        _steal_count=("steals", "count"),
+        _block_count=("blocks", "count"),
+    )
+    result["MPG"] = result["Minutes"] / result["GP"]
+    result = result.loc[result["MPG"].ge(min_mpg)].copy()
+    incomplete = ~(
+        result["_steal_count"].eq(result["GP"])
+        & result["_block_count"].eq(result["GP"])
+    )
+    missing_stints = result.loc[incomplete, ["personId", "Player", "playerteamName"]].to_dict("records")
+    if missing_stints:
+        warnings.warn(
+            f"Excluded {len(missing_stints)} player-team stints with missing steals or blocks.",
+            RuntimeWarning, stacklevel=2,
+        )
+    result = result.loc[~incomplete].copy()
+
+    if "startingPosition" in rows:
+        rows["_position"] = rows["startingPosition"].map(_position_group)
+        starts = (
+            rows.dropna(subset=["_position"])
+            .groupby(keys + ["_position"], as_index=False)
+            .agg(Starts=("gameId", "nunique"), StartingMinutes=("numMinutes", "sum"))
+            .sort_values(["Starts", "StartingMinutes", "_position"], ascending=[False, False, True])
+            .drop_duplicates(keys)
+        )
+        result = result.merge(starts[keys + ["_position"]], on=keys, how="left")
+    else:
+        result["_position"] = pd.NA
+    bio = _bio_positions(players_df)
+    result["Position"] = result["_position"].fillna(
+        result["personId"].map(bio)
+    ).fillna("Unknown")
+    result["Position Source"] = np.where(
+        result["_position"].notna(), "Starting positions",
+        np.where(result["Position"].eq("Unknown"), "Unknown", "Players.csv flags"),
+    )
+    result["SPG"] = result["Steals"] / result["GP"]
+    result["BPG"] = result["Blocks"] / result["GP"]
+    result["STOCKPG"] = result["BPG"] + result["SPG"]
+    result = result.rename(columns={
+        "playerteamName": "Team", "GP": "Games Played"
+    })
+    result = result[[
+        "personId", "Player", "Team", "Position", "Position Source",
+        "Games Played", "Minutes", "MPG", "Steals", "Blocks", "SPG", "BPG", "STOCKPG"
+    ]].sort_values(["SPG", "BPG"], ascending=False).reset_index(drop=True)
+    result.attrs["game_coverage"] = coverage
+    result.attrs["excluded_missing_stats"] = missing_stints
+    return result
